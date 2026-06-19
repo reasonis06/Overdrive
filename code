@@ -1,0 +1,328 @@
+#include <Arduino.h>
+#include <Wire.h>
+
+// 1. 조이스틱 핀 설정
+const int JOY_VRY = A1;  
+const int JOY_VRX = A2;  
+const int JOY_SW  = A0;  
+
+// 2. 초음파 및 압전 센서 핀 설정
+const int TRIG_PIN = 9;   
+const int ECHO_PIN = 8;   
+const int PIEZO_PIN = A5; 
+
+// 3. 모터 핀 설정
+const int F_IN1 = 10; const int F_IN2 = 11; const int F_IN3 = 12; const int F_IN4 = 13;
+const int R_IN1 = 2;  const int R_IN2 = 3;  const int R_IN3 = 4;  const int R_IN4 = 5;
+
+// 4. 소프트웨어 I2C 핀 설정
+const int SDA_PIN = 6;
+const int SCL_PIN = 7;
+const int LCD_ADDR = 0x27; 
+
+// 속도 제어
+const int DRIVE_SPEED_LEVEL = 10; 
+
+// 조이스틱 기준값
+const int JOY_CENTER = 500; 
+const int THRESHOLD  = 150;  
+
+// 압전 센서 최소/최대 조건
+const int PIEZO_THRESHOLD = 180; 
+const int PIEZO_MAX = 730; 
+
+// 차량 상태
+int carState = 0; 
+int prevCarState = -1; 
+
+// 전역 변수
+int prevPiezoVal = 0;
+unsigned long prevTime = 0;
+float currentRate = 0.0; 
+
+const int FILTER_SIZE = 5;
+int piezoBuffer[FILTER_SIZE];
+int bufferIndex = 0;
+
+// 오조작 및 장애물 상태 플래그
+const float PRESSURE_RATE_THRESHOLD = 2.7; 
+bool isEmergencyLock = false;              
+bool isOverPressure = false;
+bool isObstacleDetected = false; 
+bool isJoystickError = false; // ★ 추가: 조이스틱 사선 오조작 플래그
+
+// 이전 상태 저장용 (LCD 깜빡임 방지)
+bool prevEmergencyLock = false;
+bool prevOverPressure = false;
+bool prevObstacleDetected = false;
+bool prevJoystickError = false; // ★ 추가
+
+// 함수 선언
+void driveCar(int state);
+void stopAllMotors();
+float getDistance();
+void updateLCD();
+
+void softI2C_Start();
+void softI2C_Stop();
+bool softI2C_Write(uint8_t data);
+void lcd_WriteCmd(uint8_t cmd);
+void lcd_WriteData(uint8_t data);
+void lcd_Send(uint8_t value, uint8_t mode);
+void lcd_InitDirect();
+void lcd_SetCursorDirect(uint8_t col, uint8_t row);
+void lcd_PrintDirect(const char* str);
+void lcd_ClearDirect();
+
+void setup() {
+  pinMode(F_IN1, OUTPUT); pinMode(F_IN2, OUTPUT); pinMode(F_IN3, OUTPUT); pinMode(F_IN4, OUTPUT);
+  pinMode(R_IN1, OUTPUT); pinMode(R_IN2, OUTPUT); pinMode(R_IN3, OUTPUT); pinMode(R_IN4, OUTPUT);
+
+  pinMode(JOY_SW, INPUT_PULLUP);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  pinMode(SDA_PIN, INPUT_PULLUP);
+  pinMode(SCL_PIN, INPUT_PULLUP);
+
+  Serial.begin(9600);
+
+  lcd_InitDirect();
+  delay(100);
+  lcd_ClearDirect();
+  
+  lcd_SetCursorDirect(0, 0); lcd_PrintDirect("PAMD SYSTEM OS");
+  lcd_SetCursorDirect(0, 1); lcd_PrintDirect("READY TO DRIVE!");
+  delay(2000);
+  lcd_ClearDirect();
+
+  Serial.println("정지 상태 안정화 완료! PAMD 시스템 주행 시작!");
+  prevTime = millis();
+}
+
+void loop() {
+  // 1. 센서 값 읽기
+  int yVal = analogRead(JOY_VRY); 
+  int xVal = analogRead(JOY_VRX); 
+  int rawPiezoVal = analogRead(PIEZO_PIN); 
+  float distance = getDistance();     
+
+  // 2. 이동평균 필터 적용
+  piezoBuffer[bufferIndex] = rawPiezoVal;
+  bufferIndex = (bufferIndex + 1) % FILTER_SIZE;
+  int sum = 0;
+  for (int i = 0; i < FILTER_SIZE; i++) sum += piezoBuffer[i];
+  int piezoVal = sum / FILTER_SIZE;
+
+  // 3. 조이스틱 상태 판별 및 오조작 체크
+  isJoystickError = false; // 매 루프마다 초기화
+  
+  // 십자 정방향 판별 조건문
+  if (abs(xVal - JOY_CENTER) < THRESHOLD && abs(yVal - JOY_CENTER) < THRESHOLD) {
+    carState = 0; // 정중앙 (정지)
+  }
+  else if (yVal < JOY_CENTER - THRESHOLD && abs(xVal - JOY_CENTER) < THRESHOLD) {
+    carState = 1; // 전진
+  } 
+  else if (yVal > JOY_CENTER + THRESHOLD && abs(xVal - JOY_CENTER) < THRESHOLD) {
+    carState = 2; // 후진
+  } 
+  else if (xVal < JOY_CENTER - THRESHOLD && abs(yVal - JOY_CENTER) < THRESHOLD) {
+    carState = 3; // 좌회전
+  } 
+  else if (xVal > JOY_CENTER + THRESHOLD && abs(yVal - JOY_CENTER) < THRESHOLD) {
+    carState = 4; // 우회전
+  } 
+  else {
+    // 정의된 5가지 방향(정지, 전, 후, 좌, 우)이 아니면 사선 조작 상태임
+    carState = 0;          // 차량은 안전을 위해 무조건 정지시킴
+    isJoystickError = true; // 조이스틱 오조작 플래그 활성화
+  }
+
+  // 페달 기반 전진 조작 (정상 상태일 때만 작동하도록 조이스틱 에러 조건 추가)
+  bool isAcceleratorPressed = (piezoVal > PIEZO_THRESHOLD && piezoVal < PIEZO_MAX);
+  if (isAcceleratorPressed && carState == 0 && !isJoystickError) {
+    carState = 1; 
+  }
+
+  // 4. 위험 요인 판별 (플래그 갱신)
+  isOverPressure = (piezoVal >= PIEZO_MAX);
+
+  unsigned long nowTime = millis();
+  int deltaP = piezoVal - prevPiezoVal;
+  unsigned long deltaT = nowTime - prevTime;
+  
+  if (deltaT >= 20) {
+    currentRate = (float)deltaP / deltaT;
+    if (currentRate > PRESSURE_RATE_THRESHOLD && piezoVal > PIEZO_THRESHOLD) {
+      isEmergencyLock = true; 
+    }
+    prevPiezoVal = piezoVal;
+    prevTime = nowTime;
+  }
+
+  if (piezoVal <= PIEZO_THRESHOLD) {
+    isEmergencyLock = false;
+  }
+
+  if ((carState == 1) && (distance > 0 && distance <= 20.0)) {
+    isObstacleDetected = true;
+  } 
+  else if (isObstacleDetected && (carState == 0 || carState == 2)) {
+    isObstacleDetected = false;
+  }
+
+  // 5. 최종 PAMD 안전 필터링 적용 및 시리얼 출력
+  // (사선 조작 경고를 최우선 순위 중 하나로 배치)
+  if (isEmergencyLock) {
+    carState = 0; 
+    Serial.print("🚨 [오조작] 급가속 감지 잠금 작동 중! 변화율: "); Serial.println(currentRate);
+  } 
+  else if (isOverPressure) {
+    carState = 0; 
+    Serial.print("⚠️ [오조작] 압전센서 과압 감지 정지! 압전값: "); Serial.println(piezoVal);
+  } 
+  else if (isObstacleDetected) {
+    carState = 0; 
+    Serial.print("⚠️ [위험] 전방 장애물 차단 유지 중! 거리: "); Serial.print(distance); Serial.println("cm");
+  } 
+  else if (isJoystickError) {
+    carState = 0; // 안전을 위해 정지 유지
+    Serial.print("🚨 [오조작] 조이스틱 사선 조작 감지! X: "); Serial.print(xVal); Serial.print(", Y: "); Serial.println(yVal);
+  }
+  else {
+    Serial.print(" [변화율]: "); Serial.print(currentRate);
+    Serial.print(" | [거리]: "); Serial.print(distance); Serial.print("cm");
+    Serial.print(" | [압전]: "); Serial.print(piezoVal);
+    Serial.print(" | [State]: "); Serial.println(carState);
+  }
+
+  // 6. LCD 화면 실시간 업데이트 호출
+  updateLCD();
+
+  // 7. 모터 구동
+  driveCar(carState);
+}
+
+// [공통 LCD 화면 업데이트 제어]
+void updateLCD() {
+  if (isEmergencyLock != prevEmergencyLock || isOverPressure != prevOverPressure || 
+      isObstacleDetected != prevObstacleDetected || isJoystickError != prevJoystickError || carState != prevCarState) {
+    
+    lcd_ClearDirect();
+    delay(5); 
+
+    if (isEmergencyLock) {
+      lcd_SetCursorDirect(0, 0); lcd_PrintDirect("!EMERGENCY LOCK!");
+      lcd_SetCursorDirect(0, 1); lcd_PrintDirect("SUDDEN ACCEL DET");
+    } 
+    else if (isOverPressure) {
+      lcd_SetCursorDirect(0, 0); lcd_PrintDirect("!!OVERPRESSURE!!");
+      lcd_SetCursorDirect(0, 1); lcd_PrintDirect("RELEASE PEDAL!  ");
+    } 
+    else if (isObstacleDetected) {
+      lcd_SetCursorDirect(0, 0); lcd_PrintDirect("!WARNING! DANGER");
+      lcd_SetCursorDirect(0, 1); lcd_PrintDirect("OBSTACLE DETECT ");
+    } 
+    else if (isJoystickError) {
+      lcd_SetCursorDirect(0, 0); lcd_PrintDirect("!JOYSTICK ERROR!"); // ★ 추가
+      lcd_SetCursorDirect(0, 1); lcd_PrintDirect("INVALID DIRECTION"); // ★ 추가
+    }
+    else {
+      lcd_SetCursorDirect(0, 0); lcd_PrintDirect("STATUS: NORMAL  ");
+      lcd_SetCursorDirect(0, 1);
+      if (carState == 0)      lcd_PrintDirect("DRIVE: STOP     ");
+      else if (carState == 1) lcd_PrintDirect("DRIVE: FORWARD  ");
+      else if (carState == 2) lcd_PrintDirect("DRIVE: BACKWARD ");
+      else if (carState == 3) lcd_PrintDirect("DRIVE: TURN L   ");
+      else if (carState == 4) lcd_PrintDirect("DRIVE: TURN R   ");
+    }
+
+    // 다음 루프 비교를 위해 백업 고정
+    prevEmergencyLock = isEmergencyLock;
+    prevOverPressure = isOverPressure;
+    prevObstacleDetected = isObstacleDetected;
+    prevJoystickError = isJoystickError; // ★ 추가
+    prevCarState = carState;
+  }
+}
+
+// ====================================================================
+// 가상 I2C/LCD 제어 로직 (이전과 동일)
+// ====================================================================
+void softI2C_Start() {
+  pinMode(SDA_PIN, OUTPUT); digitalWrite(SDA_PIN, LOW); delayMicroseconds(10);
+  pinMode(SCL_PIN, OUTPUT); digitalWrite(SCL_PIN, LOW); delayMicroseconds(10);
+}
+void softI2C_Stop() {
+  pinMode(SDA_PIN, OUTPUT); digitalWrite(SDA_PIN, LOW); delayMicroseconds(10);
+  pinMode(SCL_PIN, INPUT_PULLUP); delayMicroseconds(10);
+  pinMode(SDA_PIN, INPUT_PULLUP); delayMicroseconds(10);
+}
+bool softI2C_Write(uint8_t data) {
+  for (uint8_t i = 0; i < 8; i++) {
+    if (data & 0x80) pinMode(SDA_PIN, INPUT_PULLUP);
+    else { pinMode(SDA_PIN, OUTPUT); digitalWrite(SDA_PIN, LOW); }
+    data <<= 1; delayMicroseconds(10);
+    pinMode(SCL_PIN, INPUT_PULLUP); delayMicroseconds(10);
+    pinMode(SCL_PIN, OUTPUT); digitalWrite(SCL_PIN, LOW); delayMicroseconds(10);
+  }
+  pinMode(SDA_PIN, INPUT_PULLUP); delayMicroseconds(10);
+  pinMode(SCL_PIN, INPUT_PULLUP); delayMicroseconds(10);
+  bool ack = (digitalRead(SDA_PIN) == LOW);
+  pinMode(SCL_PIN, OUTPUT); digitalWrite(SCL_PIN, LOW); delayMicroseconds(10);
+  return ack;
+}
+void lcd_Send(uint8_t value, uint8_t mode) {
+  uint8_t highnib = value & 0xF0; uint8_t lownib = (value << 4) & 0xF0;
+  softI2C_Start(); softI2C_Write(LCD_ADDR << 1);
+  softI2C_Write(highnib | mode | 0x0C); delayMicroseconds(10); softI2C_Write(highnib | mode | 0x08); delayMicroseconds(50);
+  softI2C_Write(lownib | mode | 0x0C);  delayMicroseconds(10); softI2C_Write(lownib | mode | 0x08); softI2C_Stop();
+  delayMicroseconds(150); 
+}
+void lcd_WriteCmd(uint8_t cmd)  { lcd_Send(cmd, 0); }
+void lcd_WriteData(uint8_t data) { lcd_Send(data, 1); }
+void lcd_InitDirect() {
+  delay(100);
+  for(int i=0; i<3; i++) {
+    softI2C_Start(); softI2C_Write(LCD_ADDR << 1); softI2C_Write(0x30 | 0x0C); delayMicroseconds(10); softI2C_Write(0x30 | 0x08); softI2C_Stop(); delay(10);
+  }
+  softI2C_Start(); softI2C_Write(LCD_ADDR << 1); softI2C_Write(0x20 | 0x0C); delayMicroseconds(10); softI2C_Write(0x20 | 0x08); softI2C_Stop(); delay(10);
+  lcd_WriteCmd(0x28); delay(5); lcd_WriteCmd(0x0C); delay(5); lcd_WriteCmd(0x06); delay(5); lcd_WriteCmd(0x01); delay(10);
+}
+void lcd_ClearDirect() { lcd_WriteCmd(0x01); delay(5); }
+void lcd_SetCursorDirect(uint8_t col, uint8_t row) {
+  int row_offsets[] = { 0x00, 0x40 }; lcd_WriteCmd(0x80 | (col + row_offsets[row])); delayMicroseconds(50);
+}
+void lcd_PrintDirect(const char* str) {
+  while (*str) { lcd_WriteData(*str++); delayMicroseconds(20); }
+}
+
+float getDistance() {
+  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000); 
+  return duration * 0.034 / 2;
+}
+void driveCar(int state) {
+  if (state == 0) { stopAllMotors(); return; }
+  if (state == 1) { 
+    digitalWrite(F_IN1, LOW);  digitalWrite(F_IN2, HIGH); digitalWrite(F_IN3, LOW);  digitalWrite(F_IN4, HIGH);
+    digitalWrite(R_IN1, LOW);  digitalWrite(R_IN2, HIGH); digitalWrite(R_IN3, HIGH); digitalWrite(R_IN4, LOW);
+  } else if (state == 2) { 
+    digitalWrite(F_IN1, HIGH); digitalWrite(F_IN2, LOW);  digitalWrite(F_IN3, HIGH); digitalWrite(F_IN4, LOW);
+    digitalWrite(R_IN1, HIGH); digitalWrite(R_IN2, LOW);  digitalWrite(R_IN3, LOW);  digitalWrite(R_IN4, HIGH);
+  } else if (state == 3) { 
+    digitalWrite(F_IN1, LOW);  digitalWrite(F_IN2, HIGH); digitalWrite(F_IN3, HIGH); digitalWrite(F_IN4, LOW); 
+    digitalWrite(R_IN1, LOW);  digitalWrite(R_IN2, HIGH); digitalWrite(R_IN3, LOW);  digitalWrite(R_IN4, HIGH); 
+  } else if (state == 4) { 
+    digitalWrite(F_IN1, HIGH); digitalWrite(F_IN2, LOW);  digitalWrite(F_IN3, LOW);  digitalWrite(F_IN4, HIGH);   
+    digitalWrite(R_IN1, HIGH); digitalWrite(R_IN2, LOW);  digitalWrite(R_IN3, HIGH); digitalWrite(R_IN4, LOW);  
+  } 
+  delay(10); 
+}
+void stopAllMotors() {
+  digitalWrite(F_IN1, LOW); digitalWrite(F_IN2, LOW); digitalWrite(F_IN3, LOW); digitalWrite(F_IN4, LOW);
+  digitalWrite(R_IN1, LOW); digitalWrite(R_IN2, LOW); digitalWrite(R_IN3, LOW); digitalWrite(R_IN4, LOW);
+}
